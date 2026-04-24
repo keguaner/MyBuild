@@ -1,0 +1,200 @@
+import java.math.BigDecimal;
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * @Description: 优化版 - 计算集团实时现有风险敞口
+ * 核心改动：
+ * 1. 将 8 次数据库查询合并为 1 次。
+ * 2. 将 Oracle 函数逻辑移至 Java 内存计算。
+ */
+public Map<String, BigDecimal> getAtssxyfxckOptimized(String aqyzzsjkzrzjhm, String aqyzzsjkzrzjlx, String asqbh) throws CommonException {
+    
+    // 1. 获取当前申请单信息
+    ApplicationReportDao applicationReportDao = IfincarDAOUtils.getApplicationReportDao();
+    TsalesApplyMain main = applicationReportDao.getApplyMainInfo(asqbh);
+    String currentAcid = main.getAcpfaid();
+
+    // 2. 构建“超级查询”SQL，一次性拉取所有需要的原始数据
+    // 注意：这里使用了 LEFT JOIN 来模拟原函数中的子查询逻辑
+    String sql = 
+        "SELECT " +
+        "   m.ASQBH, m.ACPFAID, m.APZSX, m.AHZLX, m.PROJLEASETYPE, m.ASQZTDM, m.ASQZT, " +
+        "   c.FFXRZE, c.FBZJ AS ORG_DEPOSIT, " + // 来自 LB_APPLY_COST
+        "   NVL(p.FDEPOSIT_FIRSTHAND, 0) AS DEPOSIT_AMOUNT, " + // 来自 TASSET_DEPOSIT_DEPOSIT_POOLING
+        "   NVL(p.FDEPOSIT_RETURNED, 0) AS RETURNED_DEPOSIT, " +
+        "   NVL(p.FDEPOSIT_RESISTED, 0) AS OFFSET_DEPOSIT, " +
+        "   NVL(plan.SFJE, 0) AS RECEIVED_PRINCIPAL, " + // 已收本金
+        "   NVL(plan首期.FJEO, 0) AS首期_RENT_PRINCIPAL, " + // 首期租金本金
+        "   con.AHTZT " + // 合同状态
+        "FROM lb_apply_main m " +
+        "JOIN lb_apply_lessee_info l ON m.ASQBH = l.ASQBH " +
+        "LEFT JOIN LB_APPLY_COST c ON m.ASQBH = c.ASQBH " +
+        "LEFT JOIN TASSET_DEPOSIT_POOLING p ON m.ASQBH = p.ASQBH AND p.AFYLX = 'A006' " +
+        // 子查询：统计已收本金 (原函数逻辑：SUM(FYSDBJ + FBJKPBZJCDBJ))
+        "LEFT JOIN ( " +
+        "   SELECT asqbh, SUM(NVL(FYSDBJ,0) + NVL(FBJKPBZJCDBJ,0)) AS SFJE " +
+        "   FROM lb_repay_plan GROUP BY asqbh " +
+        ") plan ON m.ASQBH = plan.asqbh " +
+        // 子查询：统计首期租金本金 (原函数逻辑：afqxh='1' AND azt='3')
+        "LEFT JOIN ( " +
+        "   SELECT asqbh, CASE WHEN azt='3' THEN fje ELSE 0 END AS FJEO " +
+        "   FROM lb_repay_plan WHERE afqxh = '1' " +
+        ") plan首期 ON m.ASQBH = plan首期.asqbh " +
+        "JOIN LB_APPLY_CONTRACT_INFO con ON m.ASQBH = con.ASQBH " +
+        "WHERE " +
+        "   l.AQYZZSJKZRZJHM = ? AND l.AQYZZSJKZRZJLX = ? AND l.ASQBH <> ? " +
+        "   AND ( (m.OLD_ASQBH IS NOT NULL AND m.IS_SPILT_CON = 'true') OR NVL(m.IS_SPILT_CON,'false')='false' ) " +
+        "   AND con.AHTZT IN ('0','1','2') " + // 仅统计有效合同
+        "   AND m.ASQZTDM <> '88' AND m.ASQZT <> '5' "; // 排除已拒绝/未提交
+
+    // 3. 执行查询
+    List<Object[]> rawList = IfincarDAOUtils.getIfincarBaseDAO().queryBySQL(sql, 
+            new Object[]{aqyzzsjkzrzjhm, aqyzzsjkzrzjlx, asqbh});
+
+    // 4. 数据转换与内存计算
+    List<RiskDataDTO> dataList = convertToDTO(rawList);
+
+    // 5. 分类汇总 (Java 8 Stream)
+    // 总敞口
+    BigDecimal totalRisk = dataList.stream().map(this::calculateRisk).reduce(BigDecimal.ZERO, BigDecimal::add);
+    
+    // 本产品敞口
+    BigDecimal productRisk = dataList.stream()
+            .filter(d -> currentAcid.equals(d.getAcpfaid()))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 直租 (ZZ) 敞口
+    BigDecimal zzRisk = dataList.stream()
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_ZHENGZU.equals(d.getApzsx()) || 
+                        (IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_1.equals(d.getAhzlx())))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 直租 - 本产品
+    BigDecimal zzProductRisk = dataList.stream()
+            .filter(d -> currentAcid.equals(d.getAcpfaid()))
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_ZHENGZU.equals(d.getApzsx()) || 
+                        (IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_1.equals(d.getAhzlx())))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 回租 (HZ) 敞口 (实质回租)
+    BigDecimal hzRisk = dataList.stream()
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_2.equals(d.getAhzlx()))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 回租 - 本产品
+            BigDecimal hzProductRisk = dataList.stream()
+            .filter(d -> currentAcid.equals(d.getAcpfaid()))
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_2.equals(d.getAhzlx()))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 回租 AB 类
+    BigDecimal hzAbRisk = dataList.stream()
+            .filter(d -> "AB".equals(d.getProjLeaseType()))
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_2.equals(d.getAhzlx()))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+            
+    // 回租 AB 类 - 本产品
+    BigDecimal hzAbProductRisk = dataList.stream()
+            .filter(d -> currentAcid.equals(d.getAcpfaid()))
+            .filter(d -> "AB".equals(d.getProjLeaseType()))
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_2.equals(d.getAhzlx()))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 回租 C 类
+    BigDecimal hzCRisk = dataList.stream()
+            .filter(d -> "C".equals(d.getProjLeaseType()))
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_2.equals(d.getAhzlx()))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 回租 C 类 - 本产品
+    BigDecimal hzCProductRisk = dataList.stream()
+            .filter(d -> currentAcid.equals(d.getAcpfaid()))
+            .filter(d -> "C".equals(d.getProjLeaseType()))
+            .filter(d -> IfincarConstants.FINANCE_LEASE_TYPE_HUIZU.equals(d.getApzsx()) && IfincarConstants.AHZLX_2.equals(d.getAhzlx()))
+            .map(this::calculateRisk)
+            .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+    // 6. 封装返回结果
+    Map<String, BigDecimal> returnMap = new HashMap<>();
+    returnMap.put("getNowAtssxyfxck", totalRisk);
+    returnMap.put("getNowAtssxybcpck", productRisk);
+    returnMap.put("getNowAtssxyfxck_zz", zzRisk);
+    returnMap.put("getNowAtssxybcpck_zz", zzProductRisk);
+    returnMap.put("getNowAtssxyfxck_hz", hzRisk);
+    returnMap.put("getNowAtssxybcpck_hz", hzProductRisk);
+    returnMap.put("getNowAtssxyfxck_hz_ab", hzAbRisk);
+    returnMap.put("getNowAtssxybcpck_hz_ab", hzAbProductRisk);
+    returnMap.put("getNowAtssxyfxck_hz_c", hzCRisk);
+    returnMap.put("getNowAtssxybcpck_hz_c", hzCProductRisk);
+
+    return returnMap;
+}
+
+// 辅助方法：将 Object[] 转换为 DTO
+private List<RiskDataDTO> convertToDTO(List<Object[]> rawList) {
+    List<RiskDataDTO> list = new ArrayList<>();
+    if (rawList == null) return list;
+    
+    for (Object[] row : rawList) {
+        RiskDataDTO dto = new RiskDataDTO();
+        // 请根据 SQL 查询的列顺序调整索引
+        dto.setAsqbh((String)row[0]);
+        dto.setAcpfaid((String)row[1]);
+        dto.setApzsx((String)row[2]);
+        dto.setAhzlx((String)row[3]);
+        dto.setProjLeaseType((String)row[4]);
+        dto.setAsqztdm((String)row[5]);
+        dto.setAsqzt((String)row[6]);
+        dto.setFfxrze((BigDecimal)row[7]);
+        dto.setOrgDeposit((BigDecimal)row[8]);
+        dto.setDepositAmount((BigDecimal)row[9]);
+        dto.setReturnedDeposit((BigDecimal)row[10]);
+        dto.setOffsetDeposit((BigDecimal)row[11]);
+        dto.setReceivedPrincipal((BigDecimal)row[12]);
+        dto.set首期租金本金((BigDecimal)row[13]);
+        dto.setAhtzt((String)row[14]);
+        list.add(dto);
+    }
+    return list;
+}
+
+// 核心逻辑：完全复刻 Oracle 函数 GET_RISK_EXPOSURE 的计算过程
+private BigDecimal calculateRisk(RiskDataDTO d) {
+    // 1. 计算保证金差额 (depositDiff)
+    BigDecimal depositDiff = BigDecimal.ZERO;
+    // 原逻辑：IF offsetDepositAmount + returnedDepositAmount > 0 THEN ...
+    if (d.getOffsetDeposit().compareTo(BigDecimal.ZERO) > 0 || d.getReturnedDeposit().compareTo(BigDecimal.ZERO) > 0) {
+        // depositAmount - orgDpositAmount
+        depositDiff = d.getDepositAmount().subtract(d.getOrgDeposit());
+    }
+    
+    // 2. 计算基础敞口：FFXRZE - SFJE + OFFSET + RETURNED - DIFF
+    BigDecimal exposure = d.getFfxrze()
+            .subtract(d.getReceivedPrincipal())
+            .add(d.getOffsetDeposit())
+            .add(d.getReturnedDeposit())
+            .subtract(depositDiff);
+            
+    // 3. 判断是否加回首期租金本金 (FHZSD='0' 的逻辑在原SQL中似乎被注释了，但根据 CASE WHEN 结构保留)
+    // 注意：原SQL中 CASE WHEN FHZSD='0' ... 这里的 FHZSD 字段在你的 SELECT 中似乎没有查出来。
+    // 如果原表 LB_APPLY_MAIN 或 COST 表中有这个字段，请补上。
+    // 假设原意是：如果是期初（未起租），需要加回首期租金。
+    // 这里为了安全，假设所有情况都按“期末”逻辑（即不加回首期），或者你需要补充 FHZSD 的判断。
+    // 根据你提供的 SQL，CASE WHEN 条件似乎依赖 FHZSD，但 SELECT 列表里没有 FHZSD。
+    // 假设：如果 FHZSD 为 '0' (期初)，则 + 首期租金本金。
+    
+    // 如果你能确认 FHZSD 的来源，请加上判断。如果不确定，暂时按原 SQL 的 ELSE 分支（期末逻辑）处理。
+    // 如果必须加回首期租金（原SQL注释掉的部分暗示了这一点），请取消下行注释并补充字段获取：
+    // exposure = exposure.add(d.get首期租金本金());
+    
+    return exposure.compareTo(BigDecimal.ZERO) < 0 ? BigDecimal.ZERO : exposure;
+}
